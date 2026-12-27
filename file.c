@@ -1,175 +1,151 @@
-#include <inttypes.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <unistd.h>
 #include <libgen.h>
 #include <sys/stat.h>
-#include <stdio.h>
 #include <string.h>
-#include <unistd.h>
 #include <fcntl.h>
-#include <sys/socket.h>
+#include <errno.h>
 
 #include "file.h"
-#include "fsock.h"
-#include "progress.h"
 
-int file_open(file *f, char *fname)
+static bool File_Init(File *f, const char *path, int fd, struct stat fileStat, const char *displayName)
+{
+    if (S_ISREG(fileStat.st_mode)) {
+        f->type = FILE_TYPE_REGULAR;
+        f->size = (usize)fileStat.st_size;
+    } else {  /* is dir */
+        f->type = FILE_TYPE_DIR;
+        f->size = 0;
+    }
+    f->mode = (u16)(fileStat.st_mode & 0777);
+
+    if (displayName == NULL) {
+        char *tmp = strdup(path);
+        if (!tmp) {
+            perror("strdup");
+            return false;
+        }
+        f->name = strdup(basename(tmp));
+        free(tmp);
+    } else {
+        f->name = strdup(displayName);
+    }
+
+    if (!f->name) {
+        perror("strdup");
+        return false;
+    }
+
+    f->fd = fd;
+    return true;
+}
+
+bool File_OpenAs(File *f, const char *path, const char *displayName)
 {
     int fd;
-    struct stat file_stat;
+    struct stat fileStat;
 
-    fd = open(fname, O_RDONLY);
-    if (fd < 0) {
-        perror("open");
-        return -1;
+    if ((fd = open(path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW)) < 0) {
+        if (errno == ELOOP) {
+            fprintf(stderr, "%s is a symlink (not supported)\n", path);
+        } else {
+            perror("open");
+        }
+        goto err;
     }
-    if (fstat(fd, &file_stat) == -1) {
+    if (fstat(fd, &fileStat) == -1) {
         perror("fstat");
-        close(fd);
-        return -1;
+        goto err_1;
     }
-    if (!S_ISREG(file_stat.st_mode)) {
-        printf("%s is not a regular file\n", fname);
-        close(fd);
-        return -1;
+    if (!(S_ISREG(fileStat.st_mode) || S_ISDIR(fileStat.st_mode))) {
+        fprintf(stderr, "%s is not a regular file or directory\n", path);
+        goto err_1;
     }
-    strncpy(f->hdr.fname, basename(fname), sizeof(f->hdr.fname) - 1);
-    f->hdr.fsize = (size_t)file_stat.st_size;
-    f->fd = fd;
-    return 0;
+    if (!File_Init(f, path, fd, fileStat, displayName)) {
+        goto err_1;
+    }
+    return true;
+err_1:
+    close(fd);
+err:
+    return false;
 }
 
-/**
- * Send file contents over socket with progress tracking
- *
- * Reads the file in chunks and sends each chunk over the socket until
- * the entire file is transferred. Updates progress bar if callback is set.
- * Uses `ftosock()` to handle the actual data transfer for each chunk.
- *
- * @param f    Pointer to file structure with open file descriptor
- * @param sock Socket descriptor to send data to
- * @return     Total bytes sent on success, -1 on error
- */
-static ssize_t file_send_contents(file *f, int sock)
+bool File_Create(File *f)
 {
-    size_t offset = 0;
-    char buf[CHUNK_SIZE] = {0};
-
-    while (offset < f->hdr.fsize) {
-        ssize_t bytes_sent = ftosock(f->fd, sock, buf, CHUNK_SIZE);
-        if (bytes_sent < 0) {
-            return -1;
-        }
-        offset += (size_t)bytes_sent;
-        if (progress_bar_callback) {
-            progress_bar_callback(offset, f->hdr.fsize);
-        }
-    }
-
-    return (ssize_t)offset;
-}
-
-ssize_t file_send(file *f, int sock)
-{
-    if (send(sock, &f->hdr, FHEADER_SIZE, 0) < 0) {
-        perror("send header");
-        return -1;
-    }
-
-    return file_send_contents(f, sock);
-}
-
-/**
- * Create a new file or truncate existing one for writing
- *
- * Creates a new file using the filename stored in the file header structure.
- * If the file already exists, it will be truncated to zero length.
- * The file is created with standard permissions (0644).
- *
- * @param f Pointer to file structure with filename in header
- * @returns 0 on success, -1 on error
- */
-static int file_create(file *f)
-{
-    int fd = open(f->hdr.fname, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    int fd = open(f->name, O_WRONLY | O_CREAT | O_TRUNC, f->mode);
     if (fd < 0) {
         perror("open");
-        return -1;
+        return false;
+    }
+    if (fchmod(fd, f->mode) < 0) {
+        perror("fchmod");
+        close(fd);
+        return false;
     }
     f->fd = fd;
-    return 0;
+    return true;
 }
 
-void file_close(file *f)
+bool File_Open(File *f, const char *path)
 {
-    close(f->fd);
-    f->fd = 0;
+    return File_OpenAs(f, path, NULL);
 }
 
-/**
- * Receive file data from socket and write to file
- *
- * Reads data from the socket in chunks and writes it to the file
- * until the expected number of bytes (f->hdr.fsize) is received.
- * Uses socktof() to handle the actual data transfer for each chunk.
- *
- * @param f Pointer to file structure with open file descriptor and size info
- * @param sock Socket descriptor to receive data from
- * @return Total bytes received on success, -1 on error
- */
-static ssize_t file_receive_contents(file *f, int sock)
+isize File_Read(File f, void *buf, usize length)
 {
-    size_t left = f->hdr.fsize;
-    char buf[CHUNK_SIZE] = {0};
-
-    while (left > 0) {
-        size_t chunk_size = CHUNK_SIZE <= left ? CHUNK_SIZE : left;
-        ssize_t bytes_read = socktof(sock, f->fd, buf, chunk_size);
-        if (bytes_read < 0) {
-            return -1;
+    isize bytesRead;
+    while (1) {
+        bytesRead = read(f.fd, buf, length);
+        if (bytesRead >= 0) {
+            break;
         }
-        left -= (size_t)bytes_read;
-    }
-    return (ssize_t)f->hdr.fsize;
-}
+        if (errno == EINTR) {
+            continue;
+        }
 
-ssize_t receive_file(int sock)
-{
-    ssize_t bytes_read, rc, retval;
-    file f = {0};
-    char clean_name[MAX_FILE_NAME + 1];
-    const char *base;
-
-    bytes_read = recv(sock, &f, FHEADER_SIZE, 0);
-    if (bytes_read <= 0 || (size_t)bytes_read < FHEADER_SIZE) {
-        printf("Unexpected amount of bytes: %zd\n", bytes_read);
+        perror("read");
         return -1;
     }
-    f.hdr.fname[MAX_FILE_NAME] = '\0';
 
-    base = basename(f.hdr.fname);
-    strncpy(clean_name, base, MAX_FILE_NAME);
-    clean_name[MAX_FILE_NAME] = '\0';
+    return bytesRead;
+}
 
-    strncpy(f.hdr.fname, clean_name, MAX_FILE_NAME);
+isize File_Write(File f, const void *buf, usize length)
+{
+    isize bytesWritten;
+    while (1) {
+        bytesWritten = write(f.fd, buf, length);
+        if (bytesWritten >= 0) {
+            break;
+        }
+        if (errno == EINTR) {
+            continue;
+        }
 
-    printf("Accepting file: name %s, size %zd...\n",
-           f.hdr.fname, f.hdr.fsize);
-
-    retval = (ssize_t)f.hdr.fsize;
-
-    rc = file_create(&f);
-    if (rc < 0) {
-        retval = rc;
-        goto ret;
+        perror("write");
+        return -1;
     }
-    rc = file_receive_contents(&f, sock);
-    if (rc < 0) {
-        retval = rc;
-        goto fclose;
-    }
-    printf("File %s received successfully\n", f.hdr.fname);
+    return bytesWritten;
+}
 
-fclose:
-    file_close(&f);
-ret:
-    return retval;
+void File_Delete(File *f)
+{
+    if (f->type != FILE_TYPE_REGULAR || f->fd < 0 || f->name == NULL) {
+        return;
+    }
+    close(f->fd);
+    unlink(f->name);
+    free(f->name);
+    *f = FILE_INIT;
+}
+
+void File_Close(File *f)
+{
+    if (f->fd >= 0) {
+        close(f->fd);
+    }
+    free(f->name);
+    *f = FILE_INIT;
 }

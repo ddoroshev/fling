@@ -1,66 +1,62 @@
+#include <assert.h>
 #include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-#include <unistd.h>
 
 #include "const.h"
-#include "file.h"
-#include "client.h"
-#include "server.h"
-#include "progress.h"
-#include "receiver.h"
+#include "fling.h"
 #include "sender.h"
-#include "version.h"
+#include "usage.h"
+#include "parse.h"
+#include "receiver.h"
 
-static void print_usage(const char *progname)
-{
-    printf("fling %s. Usage:\n", FLING_VERSION);
-    printf("  %s serve [port]               Start in server mode "
-           "(default port: " DEFAULT_PORT_STR ")\n", progname);
-    printf("  %s send <file> <host> [port]  Send a file "
-           "(default port: " DEFAULT_PORT_STR ")\n", progname);
-}
+static_assert(FLING_CHUNK_SIZE <= 1024 * 512, "FLING_CHUNK_SIZE is too large");
 
 int main(int argc, char *argv[])
 {
+    Fling_Mode mode;
+
     if (argc < 2) {
-        print_usage(argv[0]);
+        PRINT_USAGE(argv[0]);
         return 1;
     }
 
-    if (strcmp(argv[1], "serve") == 0) {
-        /* Server mode - receive files */
-        int port = DEFAULT_PORT;
-        if (argc > 2) {
-            port = atoi(argv[2]);
-            if (port == 0) {
-                printf("Incorrect port number '%s'\n", argv[2]);
-                return 1;
-            }
-        }
-        return exec_receiver(port);
+    if (!ParseMode(argv[1], &mode)) {
+        fprintf(stderr, "Unknown command: %s\n", argv[1]);
+        PRINT_USAGE(argv[0]);
+        return 1;
     }
 
-    if (strcmp(argv[1], "send") == 0) {
+    switch (mode) {
+    case MODE_SERVE: {
+        /* Server mode - receive files */
+        u16 port = DEFAULT_PORT;
+        if (argc > 2 && !ParseU16(argv[2], &port)) {
+            fprintf(stderr, "Incorrect port number '%s'\n", argv[2]);
+            return 1;
+        }
+        Fling_Receiver_Exec(port);
+        break;
+    }
+    case MODE_SEND: {
         /* Client mode - send file */
         if (argc < 4) {
-            printf("Error: Missing file or host arguments for send command\n");
-            print_usage(argv[0]);
+            fprintf(stderr, "Error: Missing file or host arguments for send command\n");
+            PRINT_USAGE(argv[0]);
             return 1;
         }
 
-        char *filename = argv[2];
-        const char *host = argv[3];
         const char *port = DEFAULT_PORT_STR;
-        
+
         if (argc > 4) {
             port = argv[4];
         }
-        
-        return exec_sender(filename, host, port);
+        if (!Fling_Sender_Exec(argv[2], argv[3], port)) {
+            return 1;
+        }
+        break;
     }
-
-    printf("Unknown command: %s\n", argv[1]);
-    print_usage(argv[0]);
-    return 1;
+    case MODE_COUNT:  /* unreachable */
+    default:
+        break;
+    }
+    return 0;
 }

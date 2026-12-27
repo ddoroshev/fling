@@ -1,7 +1,3 @@
-/**
-* @file debug.h
-* Debug utilities and macros for development builds
-*/
 #pragma once
 
 #include <stdio.h>
@@ -24,5 +20,5 @@
     printf("[DEBUG] %s:%d:%s(): " fmt "\n", \
         __FILE__, __LINE__, __func__, ##__VA_ARGS__)
 #else
-# define DPRINT(x)
+# define DPRINT(...) ((void)0)
 #endif

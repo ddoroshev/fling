@@ -1,98 +1,143 @@
-#include <string.h>
-#include <unistd.h>
-#include <inttypes.h>
+#pragma GCC diagnostic ignored "-Wunused-result"
 
+#include <string.h>
+
+#include "../fling.h"
+#include "../sock.h"
 #include "../file.h"
+#include "../sender.h"
 
 #include "test.h"
 #include "test_file.h"
 
-static void test_file_open__success(void)
+static void Test_File_Open_Success(void)
 {
-    file f = {0};
+    CLEANUP(File_Close) File f = FILE_INIT;
+    bool resFileOpen;
     int rc;
 
-    rc = file_open(&f, "tests/gen-data/" FILE_NAME_1M);
+    resFileOpen = File_Open(&f, "tests/gen-data/" FILE_NAME_1M);
 
-    CHECK(rc >= 0, "Unexpected result code: %d", rc);
-    rc = strcmp(f.hdr.fname, FILE_NAME_1M);
+    CHECK(resFileOpen, "Unexpected File_Open result code: %d", resFileOpen);
+    rc = strcmp(f.name, FILE_NAME_1M);
+    CHECK(rc == 0, "Unexpected strcmp result code: %d", rc);
+    CHECK(f.size == 1024 * 1024, "Unexpected file size: %zu", f.size);
+}
+
+static void Test_File_Open_NotFound(void)
+{
+    CLEANUP(File_Close) File f = FILE_INIT;
+    bool rc;
+
+    rc = File_Open(&f, "tests/gen-data/foobar");
+
+    CHECK(!rc, "Unexpected result code: %d", rc);
+}
+
+static void Test_File_Open_Dir(void)
+{
+    CLEANUP(File_Close) File f = FILE_INIT;
+    bool rc;
+
+    rc = File_Open(&f, "tests/gen-data");
+
+    CHECK(rc, "Unexpected result code: %d", rc);
+}
+
+static void Test_File_Open_UnsupportedDev(void)
+{
+    CLEANUP(File_Close) File f = FILE_INIT;
+    bool rc;
+
+    rc = File_Open(&f, "/dev/null");
+
+    CHECK(!rc, "Unexpected result code: %d", rc);
+}
+
+static void Test_File_Open_255(void)
+{
+    CLEANUP(File_Close) File f = FILE_INIT;
+    bool resFileOpen;
+    int rc;
+
+    resFileOpen = File_Open(&f, "tests/gen-data/" FILE_NAME_255);
+
+    CHECK(resFileOpen, "Unexpected result code: %d", resFileOpen);
+    rc = strcmp(f.name, FILE_NAME_255);
     CHECK(rc == 0, "Unexpected result code: %d", rc);
-    CHECK(f.hdr.fsize == 1024 * 1024, "Unexpected file size: %zd", f.hdr.fsize);
-
-    close(f.fd);
+    CHECK(f.size == 0, "Unexpected file size: %zu", f.size);
 }
 
-static void test_file_open__not_found(void)
+static void Test_File_Close_Success(void)
 {
-    file f = {0};
-    int rc;
+    File f = FILE_INIT;
+    File_Open(&f, "tests/gen-data/" FILE_NAME_1M);
 
-    rc = file_open(&f, "tests/gen-data/foobar");
+    File_Close(&f);
 
-    CHECK(rc == -1, "Unexpected result code: %d", rc);
+    CHECK(f.fd == -1, "Unexpected fd: %d", f.fd);
 }
 
-static void test_file_open__unsupported_dir(void)
+static void Test_File_Close_NotOpened(void)
 {
-    file f = {0};
-    int rc;
+    File f = FILE_INIT;
 
-    rc = file_open(&f, "tests/gen-data");
+    File_Close(&f);
 
-    CHECK(rc == -1, "Unexpected result code: %d", rc);
+    CHECK(f.fd == -1, "Unexpected fd: %d", f.fd);
 }
 
-static void test_file_open__unsupported_dev(void)
+static void Test_File_Send_ConcurrentAppend(void)
 {
-    file f = {0};
-    int rc;
+    int fds[2];
+    bool rc;
+    CLEANUP(Sock_Close) Sock sender = SOCK_INIT;
+    CLEANUP(Sock_Close) Sock receiver = SOCK_INIT;
+    CLEANUP(File_Close) File f = FILE_INIT;
+    char recvBuf[1024];
+    usize totalReceived = 0, expectedSize;
+    isize b;
 
-    rc = file_open(&f, "/dev/null");
+    socketpair(AF_UNIX, SOCK_STREAM, 0, fds);
+    sender.fd = fds[0];
+    receiver.fd = fds[1];
+    system("printf '0123456789' > tests/gen-data/append_test.dat");
 
-    CHECK(rc == -1, "Unexpected result code: %d", rc);
+    File_Open(&f, "tests/gen-data/append_test.dat");
+    system("printf 'ABCDEFGHIJ' >> tests/gen-data/append_test.dat");
+
+    rc = Fling_Sender_SendFile(&f, sender);
+    CHECK(rc, "Fling_Sender_SendFile failed");
+
+    while ((b = recv(receiver.fd, recvBuf, sizeof(recvBuf), MSG_DONTWAIT)) > 0) {
+        totalReceived += (usize)b;
+    }
+
+    expectedSize = FLING_NET_HEADER_SIZE + strlen(f.name) + 10;
+    CHECK(totalReceived == expectedSize, "Sent %zu bytes, expected %zu", totalReceived, expectedSize);
 }
 
-static void test_file_open__255(void)
+static void Test_File_OpenAs(void)
 {
-    file f = {0};
-    int rc;
+    CLEANUP(File_Close) File f = FILE_INIT;
+    bool rc;
 
-    rc = file_open(&f, "tests/gen-data/" FILE_NAME_255);
+    rc = File_OpenAs(&f, "tests/gen-data/" FILE_NAME_1M, "custom/path.dat");
 
-    CHECK(rc >= 0, "Unexpected result code: %d", rc);
-    rc = strcmp(f.hdr.fname, FILE_NAME_255);
-    CHECK(rc == 0, "Unexpected result code: %d", rc);
-    CHECK(f.hdr.fsize == 0, "Unexpected file size: %zd", f.hdr.fsize);
-
-    close(f.fd);
+    CHECK(rc, "Unexpected rc: %d", rc);
+    CHECK(strcmp(f.name, "custom/path.dat") == 0, "Unexpected file name: %s", f.name);
+    CHECK(f.size == 1024 * 1024, "Unexpected file size: %zu", f.size);
 }
 
-static void test_file_close__success(void)
+void Test_File_Run(void)
 {
-    file f = {0};
-    file_open(&f, "tests/gen-data/" FILE_NAME_1M);
-
-    file_close(&f);
-
-    CHECK(f.fd == 0, "Unexpected fd: %d", f.fd);
-}
-
-static void test_file_close__not_opened(void)
-{
-    file f = {0};
-
-    file_close(&f);
-
-    CHECK(f.fd == 0, "Unexpected fd: %d", f.fd);
-}
-
-void run_file_tests(void)
-{
-    test_file_open__success();
-    test_file_open__not_found();
-    test_file_open__unsupported_dir();
-    test_file_open__unsupported_dev();
-    test_file_open__255();
-    test_file_close__success();
-    test_file_close__not_opened();
+    Test_File_Open_Success();
+    Test_File_Open_NotFound();
+    Test_File_Open_Dir();
+    Test_File_Open_UnsupportedDev();
+    Test_File_Open_255();
+    Test_File_OpenAs();
+    Test_File_Close_Success();
+    Test_File_Close_NotOpened();
+    Test_File_Send_ConcurrentAppend();
 }

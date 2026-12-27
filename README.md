@@ -1,19 +1,22 @@
 # fling
 
-Fast and simple file transfer over network.
+Fast and simple file and directory transfer over network.
 
 ## Overview
 
-`fling` is a lightweight command-line tool for transferring files between machines over TCP. It focuses on simplicity and speed, with a clean progress bar showing transfer statistics.
+`fling` is a lightweight command-line tool for transferring files and directories between machines over TCP. It focuses on simplicity and speed, with a progress bar, preserved file permissions, and end-to-end delivery confirmation.
 
 ## Features
 
-- **Simple CLI**: Just two commands - `serve` and `send`
-- **Fast transfers**: Optimized for speed with efficient buffer handling
-- **Progress tracking**: Real-time progress bar with transfer speed
-- **Security**: Path traversal protection and file size validation
+- **Files and directories**: Send single files or entire directory trees recursively
+- **Simple CLI**: Two commands - `serve` and `send`
+- **Fast transfers**: Large socket buffers and `TCP_NODELAY` for near-line-speed LAN transfers
+- **Concurrent clients**: Non-blocking `poll()`-based server handling multiple transfers at once
+- **Preserved permissions**: Transfers file and directory mode bits (`rwxrwxrwx`)
+- **Delivery confirmation**: Server sends an ACK after writing all data; incomplete files are removed on error or disconnect
+- **Progress tracking**: Real-time progress bar with transfer speed and ETA
 - **Cross-platform**: Works on Linux and macOS
-- **Lightweight**: Single binary, no dependencies
+- **Lightweight**: Single static-linked binary with no external dependencies
 
 ## Build and run
 
@@ -22,17 +25,20 @@ git clone https://github.com/ddoroshev/fling.git
 cd fling
 make
 bin/fling
+
 ```
 
 ### Requirements
 
-- C compiler (gcc or clang)
-- make
-- POSIX-compliant system (Linux, macOS, \*BSD)
+* POSIX-compliant system (Linux, macOS, *BSD)
+* C compiler (`gcc` or `clang`) with C11 support
+* `make`
 
 ## Usage
 
-### Receiving files (server mode)
+### Receiving (server mode)
+
+Incoming files and directories are written to the current working directory.
 
 ```bash
 # Start server on default port (54321)
@@ -42,41 +48,58 @@ fling serve
 fling serve 8080
 ```
 
-### Sending files
+### Sending
 
 ```bash
-# Send file to host on default port
+# Send a file to host on default port
 fling send myfile.txt 192.168.1.100
 
-# Send file to host on custom port
+# Send a directory recursively
+fling send ./mydir 192.168.1.100
+
+# Send to a custom port
 fling send myfile.txt 192.168.1.100 8080
 ```
 
 #### Examples
 
 On the receiving machine:
+
 ```
 $ fling serve
-Listening on 0:54321...
+Listening on 0.0.0.0:54321...
+Accepted connection from client of 192.168.1.42:51234
+Accepting file: name document.pdf, size 16085155...
+File document.pdf received successfully
 ```
 
 On the sending machine:
+
 ```
 $ fling send document.pdf 192.168.1.100
+Sending document.pdf
 [########################################] 100% (15.34 MB / 15.34 MB) 245.67 MB/s
-File sent successfully! Completed in 0.06 seconds (245.67 MB/s avg)
+Done in 0.06 seconds (245.67 MB/s avg)
 ```
 
 ## Building and Testing
 
 ```bash
-# Build the project
+# Build release binary
 make
 
-# Build and run tests
-make test testrun
+# Build debug binary with AddressSanitizer and UBSan
+make debug
 
-# Run tests including slow/large file tests
+# Generate basic test fixtures and run test suite
+make test-data-basic
+make testrun
+
+# Run test suite with sanitizers enabled
+make testrun-debug
+
+# Generate large fixtures (up to 10 GB) and run slow tests
+make test-data-slow
 make testrun-slow
 
 # Clean build artifacts
@@ -85,21 +108,25 @@ make clean
 
 ## Performance
 
-`fling` is optimized for speed and can achieve near-line-speed transfers on local networks. In testing, it achieves:
-- ~900 MB/s on localhost transfers
-- ~110 MB/s on gigabit LAN (near theoretical maximum)
+`fling` is optimized for speed and achieves near-line-speed transfers on local networks:
+
+* ~900 MB/s on localhost
+* ~110 MB/s on gigabit LAN
 
 ## Security
 
-- **Path traversal protection**: Prevents directory traversal attacks in filenames
-- **Size validation**: Verifies file sizes before and after transfer
-- **Input validation**: Sanitizes all user inputs
+* **Path traversal protection**: Rejects absolute paths, `.`/`..` segments, empty path components, and embedded NUL bytes
+* **Permission sanitization**: Strips `SUID`, `SGID`, and sticky bits (`mode & 0777`) on both sender and receiver
+* **No symlink following**: Rejects symlinks passed directly and skips them when traversing directories
+* **Strict size enforcement**: Reads only the declared byte count and deletes partial files if a transfer is interrupted
 
 ## Limitations
 
-- Single file transfer only (no directory support yet)
-- No encryption
-- No resume capability for interrupted transfers
+* No encryption (intended for trusted local networks)
+* No resume capability for interrupted transfers
+* Symlinks and special files (FIFOs, devices, sockets) are not supported
+* Existing files with the same name on the receiver are overwritten without prompting
+* IPv4 only
 
 ## License
 
